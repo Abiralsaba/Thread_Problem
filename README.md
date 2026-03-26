@@ -1,93 +1,73 @@
-# Daemon Threads in Python
+# Python Multiprocessing: First to Finish Wins
 
-## What is a Daemon Thread?
+This repository demonstrates a specific pattern in concurrent execution: **Running multiple unmodified Python functions in parallel, where the first one to finish immediately triggers the forceful termination of all others.**
 
-A **daemon thread** is a background thread that runs behind the main program. The key rule is:
+## The Problem
+You have multiple independent workers (e.g., `run_worker_a` and `run_worker_b`) and you want to race them in parallel. If *any* of them finishes, you want all the others to stop immediately.
 
-> **When the main program exits, all daemon threads are killed instantly — no questions asked.**
+**Constraints:**
+1. You **do not want to modify** the internal code of the workers (e.g., passing and checking a `threading.Event()` inside every inner loop).
+2. The remaining "losing" workers must be killed **instantly**, not allowed to run silently in the background.
+3. The main program must continue executing subsequent serial steps after the parallel workers are handled.
 
-A **normal thread** (non-daemon) keeps the program alive until it finishes. A **daemon thread** has no such power — it dies the moment the main program is done.
+## The Solution
 
-## Normal Thread vs Daemon Thread
+In Python, you cannot forcefully kill a `threading.Thread` from the outside. If you use threads, the only safe way to stop them is to politely ask them to stop by checking a shared flag inside their loops.
 
-| Feature | Normal Thread | Daemon Thread |
-|---|---|---|
-| Keeps program alive? | ✅ Yes — program waits for it | ❌ No — program can exit anytime |
-| Gets killed on exit? | ❌ No — finishes its work first | ✅ Yes — killed instantly |
-| Clean shutdown? | ✅ Yes | ❌ No — just dies |
-| Set with | `daemon=False` (default) | `daemon=True` |
+To achieve instantaneous, non-cooperative termination from the parent, we must use the `multiprocessing` module instead. 
 
-## How to Create a Daemon Thread
+By running each worker in its own `multiprocessing.Process`, the main program can independently monitor them and use the `.terminate()` method to forcefully kill the losing processes at the exact OS level the moment a winner finishes.
 
-```python
-import threading
+### Architecture Flow
 
-# Normal thread (default)
-t1 = threading.Thread(target=my_function)
-
-# Daemon thread
-t2 = threading.Thread(target=my_function, daemon=True)
-```
-
-## How Our Project Uses Daemon Threads
-
-We have two worker files (`worker_a.py` and `worker_b.py`) that contain simple functions. These functions have **no stop logic** inside them — they just do their work.
-
-In `main.py`, we run them as **daemon threads** and use a detection loop:
-
-```python
-t1 = threading.Thread(target=run_worker_a, daemon=True)
-t2 = threading.Thread(target=run_worker_b, daemon=True)
-
-t1.start()
-t2.start()
-
-# Wait until ONE of them finishes
-while t1.is_alive() and t2.is_alive():
-    time.sleep(0.1)
-
-# Main exits here → remaining daemon thread is killed
-```
-
-### Step-by-Step Flow
-
-1. Both threads start as **daemons**
-2. Main program loops, checking every 0.1 seconds: *"Are both still alive?"*
-3. The moment **either thread finishes**, the `and` condition fails → loop breaks
-4. Main program reaches the end and **exits**
-5. Python sees only daemon threads remain → **kills them instantly**
-
-### Why `time.sleep(0.1)`?
-
-Without it, the while loop would run millions of times per second, wasting CPU. With `sleep(0.1)`, it checks 10 times per second — fast enough to detect a finished thread, while using almost zero CPU.
-
-## When to Use Daemon Threads
-
-✅ **Use daemon threads when:**
-- You cannot modify the existing worker functions
-- You don't need clean shutdown (no hardware, no file saving)
-- You want a quick "kill all" mechanism
-
-❌ **Don't use daemon threads when:**
-- You need graceful shutdown (e.g., robotics, hardware control)
-- Threads are writing to files or databases
-- You need threads to finish cleanup before dying
-
-For those cases, use `threading.Event()` with stop flags inside the worker functions instead.
-
-## Project Structure
-
-```
-Threads/
-├── main.py        # Entry point — creates daemon threads and detection loop
-├── worker_a.py    # Worker A function (no stop logic)
-├── worker_b.py    # Worker B function (no stop logic)
-└── README.md      # This file
+```text
+Main Thread
+   │
+   ├─ Step 1 & 2 (Serial execution)
+   │
+   ├─ Launch multiprocessing.Process for Worker A
+   ├─ Launch multiprocessing.Process for Worker B
+   │
+   ├─ Monitor loop over p.is_alive()
+   │
+   ├─ First process finishes! 🏆
+   ├─ Call .terminate() on the remaining processes (Force Kill) 🛑
+   │
+   └─ Step 5, 6, & 7 (Resume serial execution seamlessly)
 ```
 
 ## How to Run
 
-```bash
-cd Threads
-python3 main.py
+1. Clone the repository.
+2. Run the main script:
+   ```bash
+   python3 main.py
+   ```
+
+### Expected Output Example
+
+You will see serial steps execute, then workers run in parallel. Because the workers in this example are assigned a random number of loop iterations, the winner changes on every run. 
+
+```text
+[Step 1] Initializing system...
+[Step 2] Loading configuration...
+
+[Main] Starting processes...
+[Worker A] Started.
+[Worker A] I randomly have 9 tasks to complete.
+[Worker B] Started.
+[Worker B] I randomly have 5 tasks to complete.
+[Worker B] Working on task 1/5...
+[Worker A] Working on task 1/9...
+...
+[Worker B] I FINISHED! 🏆
+[Worker A] Working on task 6/9...
+
+[Main] A process has finished! Terminating the other one...
+[Main] Worker B won! Force killing Worker A...
+[Main] Both parallel processes are completely dead.
+
+[Step 5] Saving results...
+[Step 6] Generating report...
+[Step 7] Done! Shutting down.
 ```
